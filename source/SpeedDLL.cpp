@@ -1,4 +1,14 @@
-//#include "pch.h"
+
+#define TARGET_STARCRAFT 1
+#define TARGET_VALHALLA 2
+#define TARGET TARGET_VALHALLA
+#if TARGET == TARGET_VALHALLA
+// TODO: seems there are 3 important RDTSC instructions we need to hook: 
+// 0x00007FF62384BEBF
+// 0x00007FF62384C1D8
+// 0x00007FF62394EB7C
+#endif
+#include "pch.h"
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <winternl.h>
@@ -26,9 +36,15 @@
 using std::string;
 using std::string_view;
 
+using QueryUnbiasedInterruptTimeFn = BOOL(WINAPI*)(PULONGLONG);
+using QueryUnbiasedInterruptTimePreciseFn = VOID(WINAPI*)(PULONGLONG);
+using QueryInterruptTimePreciseFn = VOID(WINAPI*)(PULONGLONG);
+using NtQueryPerformanceCounterFn = NTSTATUS(NTAPI*)(PLARGE_INTEGER, PLARGE_INTEGER);
+
 namespace {
 constexpr NTSTATUS kStatusSuccess = static_cast<NTSTATUS>(0x00000000L);
 constexpr NTSTATUS kStatusInvalidParameter = static_cast<NTSTATUS>(0xC000000DL);
+constexpr NTSTATUS kStatusUnsuccessful = static_cast<NTSTATUS>(0xC0000001L);
 constexpr bool NtSuccess(NTSTATUS status) { return status >= 0; }
 
 struct WindowTitleFinder {
@@ -661,6 +677,37 @@ private:
 };
 
 static FakeTime g_fakeTime; // constructed after globals
+
+static bool TryGetFakeQpcTicks(LONGLONG& outTicks)
+{
+    if (!g_AnchorReady.load(std::memory_order_acquire)) return false;
+
+    const double invF = FakeTime::invFrequency();
+    if (invF == 0.0) return false;
+
+    const long double freq = 1.0L / invF;
+    const long double fakeSecondsLD = static_cast<long double>(g_fakeTime.GetFakeTimeSeconds());
+    const LONGLONG fakeRelTicks = static_cast<LONGLONG>(llround(fakeSecondsLD * freq));
+
+    outTicks = g_QpcAnchorTicks.load(std::memory_order_relaxed) + fakeRelTicks;
+    return true;
+}
+
+static bool TryGetFakeInterruptTicks(ULONGLONG& outTicks)
+{
+    if (!g_InterruptAnchorReady.load(std::memory_order_acquire)) return false;
+
+    constexpr long double TICKS_PER_SEC = 10000000.0L;
+    const long double fakeSeconds = static_cast<long double>(g_fakeTime.GetFakeTimeSeconds());
+    const long long fakeTicks = static_cast<long long>(llround(fakeSeconds * TICKS_PER_SEC));
+    const long long anchor = g_InterruptAnchorTicks100ns.load(std::memory_order_acquire);
+    long long reported = anchor + fakeTicks;
+    if (reported < 0) reported = 0;
+
+    outTicks = static_cast<ULONGLONG>(reported);
+    return true;
+}
+
 static DWORD g_workerThreadId = 0;
 
 static std::string FormatSpeedLabel(double speed)
@@ -703,23 +750,52 @@ static BOOL WINAPI HookForQueryPerformanceCounter(/*out*/ LARGE_INTEGER* lpPerfo
 {
     if (!lpPerformanceCount) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
 
-    if (!g_AnchorReady.load(std::memory_order_acquire)) {
-        // Until anchor is ready, pass through to original QPC
-        return InternalQueryPerformanceCounter(lpPerformanceCount);
+    LONGLONG fakeTicks = 0;
+    if (TryGetFakeQpcTicks(fakeTicks)) {
+        lpPerformanceCount->QuadPart = fakeTicks;
+        return TRUE;
     }
 
-    const double      invF = FakeTime::invFrequency();
-    const long double freq = (invF == 0.0) ? 0.0L : 1.0L / invF;
+    return InternalQueryPerformanceCounter(lpPerformanceCount);
+}
 
-    // fake relative ticks = round(fakeSeconds * freq)
-    const long double fakeSecondsLD = static_cast<long double>(g_fakeTime.GetFakeTimeSeconds());
-    const LONGLONG    fakeRelTicks = (invF == 0.0)
-        ? 0
-        : static_cast<LONGLONG>(llround(fakeSecondsLD * freq));
+static NTSTATUS NTAPI HookForNtQueryPerformanceCounter(PLARGE_INTEGER PerformanceCounter, PLARGE_INTEGER PerformanceFrequency)
+{
+    auto OrigNtQueryPerformanceCounter = g_hooker.getOriginal<NtQueryPerformanceCounterFn>("NtQueryPerformanceCounter");
+    if (!PerformanceCounter) return kStatusInvalidParameter;
 
-    lpPerformanceCount->QuadPart =
-        g_QpcAnchorTicks.load(std::memory_order_relaxed) + fakeRelTicks;
-    return TRUE;
+    LONGLONG fakeTicks = 0;
+    if (TryGetFakeQpcTicks(fakeTicks)) {
+        PerformanceCounter->QuadPart = fakeTicks;
+        if (PerformanceFrequency) {
+            LARGE_INTEGER freq{};
+            if (QueryPerformanceFrequency(&freq)) {
+                *PerformanceFrequency = freq;
+            } else {
+                PerformanceFrequency->QuadPart = 0;
+            }
+        }
+        return kStatusSuccess;
+    }
+
+    if (OrigNtQueryPerformanceCounter) {
+        return OrigNtQueryPerformanceCounter(PerformanceCounter, PerformanceFrequency);
+    }
+
+    if (!InternalQueryPerformanceCounter(PerformanceCounter)) {
+        return kStatusUnsuccessful;
+    }
+
+    if (PerformanceFrequency) {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq)) {
+            *PerformanceFrequency = freq;
+        } else {
+            PerformanceFrequency->QuadPart = 0;
+        }
+    }
+
+    return kStatusSuccess;
 }
 static VOID WINAPI HookForGetLocalTime(LPSYSTEMTIME lpSystemTime)
 {
@@ -944,20 +1020,75 @@ static VOID WINAPI HookForQueryInterruptTime(PULONGLONG lpInterruptTime)
     auto OrigQueryInterruptTime = g_hooker.getOriginal<decltype(&QueryInterruptTime)>("QueryInterruptTime");
     if (!lpInterruptTime) return;
 
-    if (!g_InterruptAnchorReady.load(std::memory_order_acquire) || !OrigQueryInterruptTime) {
-        if (OrigQueryInterruptTime) OrigQueryInterruptTime(lpInterruptTime);
-        else *lpInterruptTime = 0;
+    ULONGLONG fakeTicks = 0;
+    if (TryGetFakeInterruptTicks(fakeTicks)) {
+        *lpInterruptTime = fakeTicks;
         return;
     }
 
-    constexpr long double TICKS_PER_SEC = 10000000.0L;
-    const long double fakeSeconds = static_cast<long double>(g_fakeTime.GetFakeTimeSeconds());
-    const long long fakeTicks = static_cast<long long>(llround(fakeSeconds * TICKS_PER_SEC));
-    const long long anchor = g_InterruptAnchorTicks100ns.load(std::memory_order_acquire);
-    long long reported = anchor + fakeTicks;
-    if (reported < 0) reported = 0;
+    if (OrigQueryInterruptTime) {
+        OrigQueryInterruptTime(lpInterruptTime);
+    } else {
+        *lpInterruptTime = 0;
+    }
+}
 
-    *lpInterruptTime = static_cast<ULONGLONG>(reported);
+static VOID WINAPI HookForQueryInterruptTimePrecise(PULONGLONG lpInterruptTimePrecise)
+{
+    auto OrigQueryInterruptTimePrecise = g_hooker.getOriginal<QueryInterruptTimePreciseFn>("QueryInterruptTimePrecise");
+    if (!lpInterruptTimePrecise) return;
+
+    ULONGLONG fakeTicks = 0;
+    if (TryGetFakeInterruptTicks(fakeTicks)) {
+        *lpInterruptTimePrecise = fakeTicks;
+        return;
+    }
+
+    if (OrigQueryInterruptTimePrecise) {
+        OrigQueryInterruptTimePrecise(lpInterruptTimePrecise);
+    } else {
+        *lpInterruptTimePrecise = 0;
+    }
+}
+
+static BOOL WINAPI HookForQueryUnbiasedInterruptTime(PULONGLONG lpUnbiasedTime)
+{
+    auto OrigQueryUnbiasedInterruptTime = g_hooker.getOriginal<QueryUnbiasedInterruptTimeFn>("QueryUnbiasedInterruptTime");
+    if (!lpUnbiasedTime) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    ULONGLONG fakeTicks = 0;
+    if (TryGetFakeInterruptTicks(fakeTicks)) {
+        *lpUnbiasedTime = fakeTicks;
+        return TRUE;
+    }
+
+    if (OrigQueryUnbiasedInterruptTime) {
+        return OrigQueryUnbiasedInterruptTime(lpUnbiasedTime);
+    }
+
+    *lpUnbiasedTime = 0;
+    return TRUE;
+}
+
+static VOID WINAPI HookForQueryUnbiasedInterruptTimePrecise(PULONGLONG lpUnbiasedInterruptTimePrecise)
+{
+    auto OrigQueryUnbiasedInterruptTimePrecise = g_hooker.getOriginal<QueryUnbiasedInterruptTimePreciseFn>("QueryUnbiasedInterruptTimePrecise");
+    if (!lpUnbiasedInterruptTimePrecise) return;
+
+    ULONGLONG fakeTicks = 0;
+    if (TryGetFakeInterruptTicks(fakeTicks)) {
+        *lpUnbiasedInterruptTimePrecise = fakeTicks;
+        return;
+    }
+
+    if (OrigQueryUnbiasedInterruptTimePrecise) {
+        OrigQueryUnbiasedInterruptTimePrecise(lpUnbiasedInterruptTimePrecise);
+    } else {
+        *lpUnbiasedInterruptTimePrecise = 0;
+    }
 }
 
 using NtQuerySystemTime_t = NTSTATUS(NTAPI*)(PLARGE_INTEGER);
@@ -1149,14 +1280,32 @@ static void computeSystemTimesAnchor() {
 
 static void computeInterruptAnchor() {
     auto OrigQueryInterruptTime = g_hooker.getOriginal<decltype(&QueryInterruptTime)>("QueryInterruptTime");
-    if (!OrigQueryInterruptTime) return;
-
-    ULONGLONG realInterruptTicks = 0;
-    OrigQueryInterruptTime(&realInterruptTicks);
+    auto OrigQueryInterruptTimePrecise = g_hooker.getOriginal<QueryInterruptTimePreciseFn>("QueryInterruptTimePrecise");
+    auto OrigQueryUnbiasedInterruptTime = g_hooker.getOriginal<QueryUnbiasedInterruptTimeFn>("QueryUnbiasedInterruptTime");
+    auto OrigQueryUnbiasedInterruptTimePrecise = g_hooker.getOriginal<QueryUnbiasedInterruptTimePreciseFn>("QueryUnbiasedInterruptTimePrecise");
 
     constexpr long double TICKS_PER_SEC = 10000000.0L;
     const long double fakeSeconds = static_cast<long double>(g_fakeTime.GetFakeTimeSeconds());
     const long long fakeTicks = static_cast<long long>(llround(fakeSeconds * TICKS_PER_SEC));
+
+    ULONGLONG realInterruptTicks = 0;
+    bool haveTicks = false;
+    if (OrigQueryInterruptTime) {
+        OrigQueryInterruptTime(&realInterruptTicks);
+        haveTicks = true;
+    } else if (OrigQueryInterruptTimePrecise) {
+        OrigQueryInterruptTimePrecise(&realInterruptTicks);
+        haveTicks = true;
+    } else if (OrigQueryUnbiasedInterruptTime) {
+        if (OrigQueryUnbiasedInterruptTime(&realInterruptTicks)) {
+            haveTicks = true;
+        }
+    } else if (OrigQueryUnbiasedInterruptTimePrecise) {
+        OrigQueryUnbiasedInterruptTimePrecise(&realInterruptTicks);
+        haveTicks = true;
+    }
+
+    if (!haveTicks) return;
 
     const long long anchor = static_cast<long long>(realInterruptTicks) - fakeTicks;
     g_InterruptAnchorTicks100ns.store(anchor, std::memory_order_release);
@@ -1184,6 +1333,15 @@ static bool hookInstall()
         log_message("Successfully hooked QueryPerformanceCounter\n");
         computeAnchor(); // continuity at the instant of activation
         log_message("Anchor computed\n");
+    }
+    if (!g_hooker.createHook(L"ntdll.dll", "NtQueryPerformanceCounter", (void*)&HookForNtQueryPerformanceCounter)) {
+        log_message("Failed to create hook for NtQueryPerformanceCounter\n");
+        ok = false;
+    }
+    else {
+        log_message("Successfully hooked NtQueryPerformanceCounter\n");
+        computeAnchor();
+        log_message("Anchor recomputed via NtQueryPerformanceCounter\n");
     }
     if (!g_hooker.createHook("GetLocalTime", (void*)&HookForGetLocalTime)) {
         log_message("Failed to create hook for GetLocalTime\n");
@@ -1243,6 +1401,33 @@ static bool hookInstall()
         log_message("Successfully hooked QueryInterruptTime\n");
         computeInterruptAnchor();
         log_message("Interrupt-time anchor computed\n");
+    }
+    if (!g_hooker.createHook("QueryInterruptTimePrecise", (void*)&HookForQueryInterruptTimePrecise)) {
+        log_message("Failed to create hook for QueryInterruptTimePrecise\n");
+        ok = false;
+    }
+    else {
+        log_message("Successfully hooked QueryInterruptTimePrecise\n");
+        computeInterruptAnchor();
+        log_message("Interrupt-time anchor computed via QueryInterruptTimePrecise\n");
+    }
+    if (!g_hooker.createHook("QueryUnbiasedInterruptTime", (void*)&HookForQueryUnbiasedInterruptTime)) {
+        log_message("Failed to create hook for QueryUnbiasedInterruptTime\n");
+        ok = false;
+    }
+    else {
+        log_message("Successfully hooked QueryUnbiasedInterruptTime\n");
+        computeInterruptAnchor();
+        log_message("Interrupt-time anchor computed via QueryUnbiasedInterruptTime\n");
+    }
+    if (!g_hooker.createHook("QueryUnbiasedInterruptTimePrecise", (void*)&HookForQueryUnbiasedInterruptTimePrecise)) {
+        log_message("Failed to create hook for QueryUnbiasedInterruptTimePrecise\n");
+        ok = false;
+    }
+    else {
+        log_message("Successfully hooked QueryUnbiasedInterruptTimePrecise\n");
+        computeInterruptAnchor();
+        log_message("Interrupt-time anchor computed via QueryUnbiasedInterruptTimePrecise\n");
     }
     if (!g_hooker.createHook(L"ntdll.dll", "NtQuerySystemTime", (void*)&HookForNtQuerySystemTime)) {
         log_message("Failed to create hook for NtQuerySystemTime\n");
@@ -1309,7 +1494,7 @@ static DWORD WINAPI Worker(LPVOID)
     CreateAndBindConsole();
     log_startup_info();
     log_message("Worker start\n");
-
+#if TARGET == TARGET_STARCRAFT
     MSG initMsg;
     PeekMessage(&initMsg, nullptr, WM_NULL, WM_NULL, PM_NOREMOVE);
 
@@ -1333,7 +1518,7 @@ static DWORD WINAPI Worker(LPVOID)
         message += "but found: \"" + currentTitle + "\"\n";
         log_message(message);
     }
-
+#endif
     if (!hookInstall()) {
         log_message("Hook installation reported errors\n");
     }
