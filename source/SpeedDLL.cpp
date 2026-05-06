@@ -87,7 +87,7 @@ static BOOL CALLBACK EnumWindowTitleProc(HWND hwnd, LPARAM lParam)
 }
 
 constexpr double kDefaultSpeedFactor = 1.0;
-constexpr double kSpeedStep = 0.3;
+constexpr double kSpeedStep = 0.1;
 constexpr double kMinSpeedFactor = 0.1;
 constexpr UINT HOTKEY_ID_DECREASE = 1;
 constexpr UINT HOTKEY_ID_INCREASE = 2;
